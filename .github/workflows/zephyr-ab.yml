@@ -1,0 +1,82 @@
+name: Zephyr parallel comparison (temporary)
+
+# Times run-tests.sh in three modes on the same runner. Every run starts in a
+# new container, so ccache is empty. Each job uses a different order, so that
+# no mode always goes first.
+
+on:
+  push:
+    branches: [ zephyr-ab ]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: ${{ matrix.zephyr-ref }} / wolfSSL ${{ matrix.wolfssl-ref }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - zephyr-ref: v4.3.0
+            wolfssl-ref: master
+            order: serial parallel limited
+          - zephyr-ref: v4.3.0
+            wolfssl-ref: v5.9.6-stable
+            order: limited parallel serial
+          - zephyr-ref: v4.4.0
+            wolfssl-ref: master
+            order: parallel limited serial
+          - zephyr-ref: v4.4.0
+            wolfssl-ref: v5.9.6-stable
+            order: serial limited parallel
+          - zephyr-ref: v4.5.0
+            wolfssl-ref: master
+            order: limited serial parallel
+          - zephyr-ref: v4.5.0
+            wolfssl-ref: v5.9.6-stable
+            order: parallel serial limited
+    env:
+      IMAGE: ghcr.io/wolfssl/wolfpsa-ci-zephyr:${{ matrix.zephyr-ref }}
+      LABEL: ${{ matrix.zephyr-ref }}|${{ matrix.wolfssl-ref }}
+      ORDER: ${{ matrix.order }}
+    steps:
+      - name: Checkout wolfPSA
+        uses: actions/checkout@v5
+        with:
+          path: wolfPSA
+          persist-credentials: false
+
+      - name: Checkout wolfSSL
+        uses: actions/checkout@v5
+        with:
+          repository: wolfSSL/wolfssl
+          ref: ${{ matrix.wolfssl-ref }}
+          path: wolfssl
+          persist-credentials: false
+
+      - name: Pull image
+        run: docker pull "$IMAGE"
+
+      - name: Compare
+        run: |
+          cpu=$(lscpu | sed -n 's/^Model name: *//p')
+          failed=0
+          for mode in $ORDER; do
+            case $mode in
+              serial)   opts=(-e JOBS=1) ;;
+              parallel) opts=(-e JOBS=4) ;;
+              limited)  opts=(-e JOBS=4 -e CMAKE_BUILD_PARALLEL_LEVEL=2) ;;
+            esac
+            start=$SECONDS
+            rc=0
+            docker run --rm -v "$PWD:/src" "${opts[@]}" \
+              -e EXTRA_MODULE_ARG="-DEXTRA_ZEPHYR_MODULES=/src/wolfssl;/src/wolfPSA" \
+              "$IMAGE" bash /src/wolfPSA/.github/scripts/run-tests.sh || rc=$?
+            [ "$rc" -eq 0 ] || failed=1
+            echo "AB|$LABEL|$cpu|$mode|$((SECONDS - start))|rc=$rc" |
+              tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"
